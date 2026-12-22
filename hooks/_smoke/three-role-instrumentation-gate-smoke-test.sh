@@ -1597,7 +1597,7 @@ fi
 # ════════════════════════════════════════════════════════════════════════════════════════════════════
 T3140="$TMP/t3140"; mkdir -p "$T3140"
 cat > "$T3140/routes.json" <<'T3140J'
-{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-5":{"tier_equivalent":"opus"},"claude-fable-5-1":{"tier_equivalent":"fable"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-5","size_models":{"L":"claude-fable-5-1"}}}}
+{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-6":{"tier_equivalent":"opus"},"claude-fable-5-2":{"tier_equivalent":"fable"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-6","size_models":{"L":"claude-fable-5-2"}}}}
 T3140J
 # plan3140 <session> <task> <ticket-size> <planner-model-id> -> RC OUT (check --enforce-role-models exit + output)
 plan3140() {
@@ -1605,7 +1605,7 @@ plan3140() {
   mkdir -p "$T3140/tasks/$s"
   printf '{"id":"%s","subject":"FIXTURE-SUBJECT-SENTINEL","metadata":{"size":"%s"}}' "$t" "$sz" > "$T3140/tasks/$s/$t.json"
   # every role carries an on-policy transcript model (the version-pin sub-leg fails CLOSED on a model-less one)
-  mk_sub_model "$s" agP "$pm"; mk_sub_model "$s" agR claude-opus-5-5; mk_sub_model "$s" agE claude-sonnet-5-5; mk_sub_model "$s" agV claude-opus-5-5
+  mk_sub_model "$s" agP "$pm"; mk_sub_model "$s" agR claude-opus-5-6; mk_sub_model "$s" agE claude-sonnet-5-6; mk_sub_model "$s" agV claude-opus-5-6
   appendL --session "$s" --task "$t" --role planner          --agent agP --artifact "$LART_PLAN"
   appendL --session "$s" --task "$t" --role plan-review       --agent agR --artifact "$LART_REV"
   appendL --session "$s" --task "$t" --role executor          --agent agE --artifact "branch feat/x"
@@ -1613,19 +1613,19 @@ plan3140() {
   OUT=$(env -u CC_ROLES_ENV THREE_ROLE_LEDGER_DIR="$LEDGERDIR" THREE_ROLE_PROJECTS_ROOT="$PROJROOT" CLAUDE_PROJECT_DIR="$PROJ" \
     CC_ROUTES_JSON="$T3140/routes.json" PROGRESS_TASKS_DIR="$T3140/tasks" node "$LED" check --session "$s" --task "$t" --enforce-role-models 2>&1); RC=$?
 }
-plan3140 s3140a 9001 L claude-opus-5-5
+plan3140 s3140a 9001 L claude-opus-5-6
 { [ "$RC" = "2" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY:'; } \
   && ok "#3140 AC-2.7: size-L ticket + planner on opus -> exit 2 MODEL-POLICY (down-tier vs the size-L expectation)" || bad "#3140 AC-2.7 {L,opus} should block (rc=$RC out=$OUT)"
-plan3140 s3140b 9001 L claude-fable-5-1
+plan3140 s3140b 9001 L claude-fable-5-2
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY:'; } \
   && ok "#3140 AC-2.7: size-L ticket + planner on fable -> exit 0, no MODEL-POLICY" || bad "#3140 AC-2.7 {L,fable} should pass (rc=$RC out=$OUT)"
-plan3140 s3140c 9002 S claude-fable-5-1
+plan3140 s3140c 9002 S claude-fable-5-2
 { [ "$RC" = "0" ] && printf '%s' "$OUT" | command grep -q 'CLOSE-UPTIER'; } \
   && ok "#3140 AC-2.7: size-S ticket + planner on fable -> exit 0 with a CLOSE-UPTIER note (unchanged #1624 rule)" || bad "#3140 AC-2.7 {S,fable} should be an allowed up-tier (rc=$RC out=$OUT)"
-plan3140 s3140d 9002 S claude-opus-5-5
+plan3140 s3140d 9002 S claude-opus-5-6
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'CLOSE-UPTIER\|MODEL-POLICY:'; } \
   && ok "#3140 AC-2.7: size-S ticket + planner on opus -> exit 0, no note" || bad "#3140 AC-2.7 {S,opus} should be clean (rc=$RC out=$OUT)"
-plan3140 s3140e 9003 XL claude-opus-5-5
+plan3140 s3140e 9003 XL claude-opus-5-6
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY:'; } \
   && ok "#3140 AC-2.7 (held-out): invalid size XL + planner on opus -> exit 0 (fails toward opus)" || bad "#3140 AC-2.7 {XL,opus} should pass (rc=$RC out=$OUT)"
 LEAK3140="$OUT"
@@ -1633,7 +1633,7 @@ if [ -f "$(dirname "$LED")/../config/cc-routes.json" ]; then
   # Pin-wins on the completion gate needs the LIVE routes (a pin is blind under the CC_ROUTES_JSON seam).
   export CC_SEAT_PINS_FILE="$T3140/pins.json"
   mkdir -p "$T3140/tasks/s3140g"; printf '{"id":"9005","subject":"FIXTURE-SUBJECT-SENTINEL","metadata":{"size":"L"}}' > "$T3140/tasks/s3140g/9005.json"
-  mk_sub_model s3140g agP claude-opus-5-5; mk_sub_model s3140g agR claude-opus-5-5; mk_sub_model s3140g agE claude-sonnet-5-5; mk_sub_model s3140g agV claude-opus-5-5
+  mk_sub_model s3140g agP claude-opus-5-6; mk_sub_model s3140g agR claude-opus-5-6; mk_sub_model s3140g agE claude-sonnet-5-6; mk_sub_model s3140g agV claude-opus-5-6
   appendL --session s3140g --task 9005 --role planner --agent agP --artifact "$LART_PLAN"
   appendL --session s3140g --task 9005 --role plan-review --agent agR --artifact "$LART_REV"
   appendL --session s3140g --task 9005 --role executor --agent agE --artifact "branch feat/x"
@@ -1649,7 +1649,7 @@ if [ -f "$(dirname "$LED")/../config/cc-routes.json" ]; then
     node "$LED" check --session s3140g --task 9005 --enforce-role-models 2>&1); RC=$?
   { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY:'; } \
     && ok "#3140 AC-2.7 (live config, control): unpinned size-L ticket + opus planner -> exit 0 (the #302 zai row answers opus; the size-L fable overlay is removed)" || bad "#3140 live control (rc=$RC out=$OUT)"
-  mk_sub_model s3140g agS claude-sonnet-5-5
+  mk_sub_model s3140g agS claude-sonnet-5-6
   appendL --session s3140g --task 9005 --role planner --agent agS --artifact "$LART_PLAN"
   OUT=$(env -u CC_ROLES_ENV -u CC_ROUTES_JSON THREE_ROLE_LEDGER_DIR="$LEDGERDIR" THREE_ROLE_PROJECTS_ROOT="$PROJROOT" CLAUDE_PROJECT_DIR="$PROJ" PROGRESS_TASKS_DIR="$T3140/tasks" \
     node "$LED" check --session s3140g --task 9005 --enforce-role-models 2>&1); RC=$?

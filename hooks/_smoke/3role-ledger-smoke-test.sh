@@ -1653,26 +1653,32 @@ cat > "$OR_FIX/routes.json" <<'ORJSON'
   }
 }
 ORJSON
-mk_or_transcript() {   # $1=path $2=nonce $3=served-model $4=lead-with-ai-title(0|1) $5=dispatch-cwd (optional, #2700)
+mk_or_transcript() {   # $1=path $2=nonce $3=served-model $4=lead(0|1=ai-title|session-owner) $5=dispatch-cwd (optional, #2700) $6=role (optional, #3593; default plan-review)
   node -e '
     const fs = require("fs");
-    const [ , outPath, nonce, model, leadTitle, cwd ] = process.argv;
+    const [ , outPath, nonce, model, leadTitle, cwd, roleArg ] = process.argv;
+    const role = roleArg || "plan-review";
     const lines = [];
     if (leadTitle === "1") lines.push(JSON.stringify({ type: "ai-title", aiTitle: "smoke fixture title", sessionId: "or-fixture" }));
+    // #3593 — the Claude bg-seat bookkeeping lead, measured live 2026-11-11 on BOTH #370 r2 Claude
+    // transcripts: line 0 is {"type":"session-owner","accountUuid":...,"organizationUuid":...,
+    // "sessionId":...} and line 1 the real enqueue record. Fixture ids in the or-fixture style only.
+    if (leadTitle === "session-owner") lines.push(JSON.stringify({ type: "session-owner",
+      accountUuid: "or-fixture-account", organizationUuid: "or-fixture-org", sessionId: "or-fixture" }));
     lines.push(JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: "2026-01-01T00:00:00.000Z",
-      sessionId: "or-fixture", content: "3ROLE_TASK:t ROLE:plan-review\nDISPATCH-NONCE:" + nonce + "\n\nreview this plan" }));
+      sessionId: "or-fixture", content: "3ROLE_TASK:t ROLE:" + role + "\nDISPATCH-NONCE:" + nonce + "\n\nreview this plan" }));
     // #2700 R3 (measured shape): a dequeue record, then the first `user` record -- the FIRST record that
     // carries `cwd` on the real corpus, never record 1 (the bound enqueue record).
     lines.push(JSON.stringify({ type: "queue-operation", operation: "dequeue", timestamp: "2026-01-01T00:00:01.000Z", sessionId: "or-fixture" }));
     const userRec = { type: "user", timestamp: "2026-01-01T00:00:02.000Z",
-      message: { role: "user", content: "3ROLE_TASK:t ROLE:plan-review\nDISPATCH-NONCE:" + nonce } };
+      message: { role: "user", content: "3ROLE_TASK:t ROLE:" + role + "\nDISPATCH-NONCE:" + nonce } };
     if (cwd) userRec.cwd = cwd;
     lines.push(JSON.stringify(userRec));
     const asstRec = { type: "assistant", timestamp: "2026-01-01T00:00:03.000Z", message: { model, content: [ { type: "text", text: "ok" } ] } };
     if (cwd) asstRec.cwd = cwd;
     lines.push(JSON.stringify(asstRec));
     fs.writeFileSync(outPath, lines.join("\n") + "\n");
-  ' "$1" "$2" "$3" "$4" "${5:-}"
+  ' "$1" "$2" "$3" "$4" "${5:-}" "${6:-}"
 }
 
 # (a) forged-marker control: role=execution-review carries dispatch=subprocess-openrouter, but the SSOT seat
@@ -1750,6 +1756,134 @@ OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_
 { [ "$RC" = "0" ] && echo "$OUT" | grep -qi "OK"; } \
   && ok "#1947 AC-11 regression(d): a leading ai-title bookkeeping record before the real enqueue record does not defeat the M2 tag+nonce binding -> still exits 0" \
   || bad "#1947 AC-11 regression(d) should still exit 0 with a leading ai-title record (rc=$RC out=$OUT)"
+
+# (e) #3593 AC-1 — the Claude bg-seat bookkeeping lead: a leading {"type":"session-owner",...} record
+#     (measured live 2026-11-11 on BOTH #370 r2 Claude bg-seat transcripts: accountUuid/organizationUuid/
+#     sessionId only — structurally never carries the brief, same class as ai-title) before the real
+#     enqueue record must NOT defeat the M2 tag+nonce binding. The both-ends pair with arm (d): after
+#     #3593 BOTH vendors' bookkeeping shapes are tolerated by the SAME evaluator.
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes.json"
+  node "$LED" append --session orFixE --task t --role planner --skip-reason "fixture: not under test in AC-1(e)" >/dev/null
+  node "$LED" append --session orFixE --task t --role executor --skip-reason "fixture: not under test in AC-1(e)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-e.md"
+  node "$LED" append --session orFixE --task t --role execution-review --oracle "$OR_FIX/artifacts/er-e.md" >/dev/null
+  mk_or_transcript "$OR_FIX/transcripts/fixE.jsonl" "OR-NONCE-THIS-RUN-E" "moonshotai/kimi-k3" session-owner
+  printf '## Review\nDecision: PASS\nDISPATCH-NONCE:OR-NONCE-THIS-RUN-E\n' > "$OR_FIX/artifacts/plan-e.md"
+  node "$LED" append --session orFixE --task t --role plan-review --dispatch subprocess-openrouter \
+    --transcript "$OR_FIX/transcripts/fixE.jsonl" --nonce "OR-NONCE-THIS-RUN-E" \
+    --artifact "$OR_FIX/artifacts/plan-e.md" --verdict PASS >/dev/null
+)
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes.json"; node "$LED" check --session orFixE --task t 2>&1); RC=$?
+{ [ "$RC" = "0" ] && echo "$OUT" | grep -qi "OK"; } \
+  && ok "#3593 AC-1(e): a leading session-owner bookkeeping record before the real enqueue record does not defeat the M2 tag+nonce binding -> exits 0" \
+  || bad "#3593 AC-1(e) should exit 0 with a leading session-owner record (rc=$RC out=$OUT)"
+# (e-neg) the skip never weakens binding: a session-owner lead with a WRONG nonce in the enqueue record
+#     still BLOCKs on M2 — negative control, green on BOTH sides of the change.
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes.json"
+  node "$LED" append --session orFixEneg --task t --role planner --skip-reason "fixture: not under test in AC-1(e-neg)" >/dev/null
+  node "$LED" append --session orFixEneg --task t --role executor --skip-reason "fixture: not under test in AC-1(e-neg)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-eneg.md"
+  node "$LED" append --session orFixEneg --task t --role execution-review --oracle "$OR_FIX/artifacts/er-eneg.md" >/dev/null
+  mk_or_transcript "$OR_FIX/transcripts/fixEneg.jsonl" "OR-NONCE-different-run" "moonshotai/kimi-k3" session-owner
+  printf '## Review\nDecision: PASS\nDISPATCH-NONCE:OR-NONCE-THIS-RUN-ENEG\n' > "$OR_FIX/artifacts/plan-eneg.md"
+  node "$LED" append --session orFixEneg --task t --role plan-review --dispatch subprocess-openrouter \
+    --transcript "$OR_FIX/transcripts/fixEneg.jsonl" --nonce "OR-NONCE-THIS-RUN-ENEG" \
+    --artifact "$OR_FIX/artifacts/plan-eneg.md" --verdict PASS >/dev/null
+)
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes.json"; node "$LED" check --session orFixEneg --task t 2>&1); RC=$?
+{ [ "$RC" != "0" ] && echo "$OUT" | grep -q "first record does not carry BOTH the spawn tag"; } \
+  && ok "#3593 AC-1(e-neg): a session-owner lead with a WRONG nonce still BLOCKs on M2 — the skip never weakens binding" \
+  || bad "#3593 AC-1(e-neg) should BLOCK on M2 despite the session-owner lead (rc=$RC out=$OUT)"
+
+# (f) #3593 AC-2 — de-shadowing: a synthesized bare agent-tool spawn row (agentId + model fields, NO
+#     artifact_path, NO skip_reason — fake or-fixture ids, never a copy of a real row) written straight
+#     into the fixture ledger AFTER a real planner completion row (subprocess row, artifact + nonce-bound
+#     fixture transcript) must NOT displace it: last-row-wins made the spawn row effective and reported
+#     the completed work as missing (the measured live #370 planner shadow).
+cat > "$OR_FIX/routes-f.json" <<'ORJSONF'
+{
+  "seats": {
+    "planner": { "provider": "openrouter", "model": "moonshotai/kimi-k3", "dispatch": "subprocess-openrouter" }
+  }
+}
+ORJSONF
+OR_FIXF_PROJECTS="$OR_FIX/projects-f"
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"
+  node "$LED" append --session orFixF --task t --role plan-review --skip-reason "fixture: not under test in AC-2(f)" >/dev/null
+  node "$LED" append --session orFixF --task t --role executor --skip-reason "fixture: not under test in AC-2(f)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-f.md"
+  node "$LED" append --session orFixF --task t --role execution-review --oracle "$OR_FIX/artifacts/er-f.md" >/dev/null
+  mk_or_transcript "$OR_FIX/transcripts/fixF.jsonl" "OR-NONCE-THIS-RUN-F" "moonshotai/kimi-k3" 0 "" planner
+  printf '## Plan\n### Binary AC\nDISPATCH-NONCE:OR-NONCE-THIS-RUN-F\n' > "$OR_FIX/artifacts/plan-f.md"
+  node "$LED" append --session orFixF --task t --role planner --dispatch subprocess-openrouter \
+    --transcript "$OR_FIX/transcripts/fixF.jsonl" --nonce "OR-NONCE-THIS-RUN-F" \
+    --artifact "$OR_FIX/artifacts/plan-f.md" >/dev/null
+  mk_sub orFixF or-fix-spawn-f
+)
+printf '{"session":"orFixF","task":"t","role":"planner","agentId":"or-fix-spawn-f","model":"claude-opus-5-6","modelVersion":"2026-01-01","closedAt":"2026-01-02T00:00:00.000Z"}\n' >> "$OR_FIX/ledger/orFixF/t.jsonl"
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"; node "$LED" check --session orFixF --task t 2>&1); RC=$?
+{ [ "$RC" = "0" ] && echo "$OUT" | grep -qi "OK"; } \
+  && ok "#3593 AC-2(f): a bare spawn row appended after a real planner completion row no longer shadows it -> check exits 0" \
+  || bad "#3593 AC-2(f) should exit 0 (spawn row must not shadow the completion row) (rc=$RC out=$OUT)"
+# (f1) fail-closed preserved, green on BOTH sides: an executor role holding ONLY the bare spawn row still
+#     BLOCKs with today's exact string — the predicate must not make spawn-only roles pass.
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"
+  node "$LED" append --session orFixF1 --task t --role planner --skip-reason "fixture: not under test in AC-2(f1)" >/dev/null
+  node "$LED" append --session orFixF1 --task t --role plan-review --skip-reason "fixture: not under test in AC-2(f1)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-f1.md"
+  node "$LED" append --session orFixF1 --task t --role execution-review --oracle "$OR_FIX/artifacts/er-f1.md" >/dev/null
+  mk_sub orFixF1 or-fix-spawn-f1
+)
+printf '{"session":"orFixF1","task":"t","role":"executor","agentId":"or-fix-spawn-f1","model":"claude-opus-5-6","modelVersion":"2026-01-01","closedAt":"2026-01-02T00:00:00.000Z"}\n' >> "$OR_FIX/ledger/orFixF1/t.jsonl"
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"; node "$LED" check --session orFixF1 --task t 2>&1); RC=$?
+{ [ "$RC" != "0" ] && echo "$OUT" | grep -qF 'executor artifact_path missing (PR URL / commit / branch string)'; } \
+  && ok "#3593 AC-2(f1): an executor role holding ONLY the bare spawn row still BLOCKs with today's exact 'artifact_path missing' string (fail-closed preserved)" \
+  || bad "#3593 AC-2(f1) should BLOCK with 'executor artifact_path missing (PR URL / commit / branch string)' (rc=$RC out=$OUT)"
+# (f2) green on BOTH sides: a trailing skip_reason row after a completion row STAYS the effective planner
+#     row (the #881 inline-skip carve-out must stay selectable — a 'latest artifact strictly' predicate
+#     would flip this). The completion row's artifact deliberately does NOT exist, so if it were selected
+#     the check would BLOCK — rc 0 proves the skip row governs, today's behavior unchanged.
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"
+  node "$LED" append --session orFixF2 --task t --role plan-review --skip-reason "fixture: not under test in AC-2(f2)" >/dev/null
+  node "$LED" append --session orFixF2 --task t --role executor --skip-reason "fixture: not under test in AC-2(f2)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-f2.md"
+  node "$LED" append --session orFixF2 --task t --role execution-review --oracle "$OR_FIX/artifacts/er-f2.md" >/dev/null
+  mk_sub orFixF2 or-fix-comp-f2
+)
+printf '{"session":"orFixF2","task":"t","role":"planner","agentId":"or-fix-comp-f2","artifact_path":"%s/artifacts/plan-f2-missing.md","closedAt":"2026-01-01T00:00:00.000Z"}\n' "$OR_FIX" >> "$OR_FIX/ledger/orFixF2/t.jsonl"
+printf '{"session":"orFixF2","task":"t","role":"planner","skip_reason":"fixture: trailing inline-skip stays effective (f2)","closedAt":"2026-01-02T00:00:00.000Z"}\n' >> "$OR_FIX/ledger/orFixF2/t.jsonl"
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"; node "$LED" check --session orFixF2 --task t 2>&1); RC=$?
+{ [ "$RC" = "0" ] && echo "$OUT" | grep -qi "OK"; } \
+  && ok "#3593 AC-2(f2): a trailing skip_reason row after a completion row stays the effective planner row (inline-skip carve-out still selectable, today's behavior unchanged)" \
+  || bad "#3593 AC-2(f2) should stay green with the trailing skip_reason row effective (rc=$RC out=$OUT)"
+# (f3) a `pending:true` row (the pre-launch liveness marker — even one already carrying an artifact_path,
+#     the #2902 pre-repair split shape) appended AFTER a real completion row must not shadow it: the
+#     completion is the evidence, the pending stamp is in-flight state. At base last-row-wins made the
+#     pending row effective and check BLOCKed with the pending-stamp string. Fake or-fixture ids only.
+( export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"
+  node "$LED" append --session orFixF3 --task t --role plan-review --skip-reason "fixture: not under test in AC-2(f3)" >/dev/null
+  node "$LED" append --session orFixF3 --task t --role executor --skip-reason "fixture: not under test in AC-2(f3)" >/dev/null
+  printf 'Decision: PASS\n' > "$OR_FIX/artifacts/er-f3.md"
+  node "$LED" append --session orFixF3 --task t --role execution-review --oracle "$OR_FIX/artifacts/er-f3.md" >/dev/null
+  printf '## Plan\n### Binary AC\nDISPATCH-NONCE:OR-NONCE-THIS-RUN-F3\n' > "$OR_FIX/artifacts/plan-f3.md"
+  mk_or_transcript "$OR_FIX/transcripts/fixF3.jsonl" "OR-NONCE-THIS-RUN-F3" "moonshotai/kimi-k3" 0 "" planner
+  node "$LED" append --session orFixF3 --task t --role planner --dispatch subprocess-openrouter \
+    --transcript "$OR_FIX/transcripts/fixF3.jsonl" --nonce "OR-NONCE-THIS-RUN-F3" \
+    --artifact "$OR_FIX/artifacts/plan-f3.md" >/dev/null
+)
+printf '{"session":"orFixF3","task":"t","role":"planner","pending":true,"artifact_path":"%s/artifacts/plan-f3.md","run_id":"or-fix-pending-f3","closedAt":"2026-01-02T00:00:00.000Z"}\n' "$OR_FIX" >> "$OR_FIX/ledger/orFixF3/t.jsonl"
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"; node "$LED" check --session orFixF3 --task t 2>&1); RC=$?
+{ [ "$RC" = "0" ] && echo "$OUT" | grep -qi "OK"; } \
+  && ok "#3593 AC-2(f3): a pending:true row appended after a real completion row does not shadow it (pending is the liveness marker, never completed evidence)" \
+  || bad "#3593 AC-2(f3) should exit 0 with the completion row effective, not the pending stamp (rc=$RC out=$OUT)"
+
+# (g) #3593 AC-3 — resolve-artifact de-shadowing: on the (f) fixture ledger (completion row then bare
+#     spawn row), resolve-artifact must print the resolved artifact path and exit 0 — at base the spawn
+#     row made it exit 1, silent (the convention-dir fallback lost the row to the same shadow).
+OUT=$(export THREE_ROLE_LEDGER_DIR="$OR_FIX/ledger"; export CC_ROUTES_JSON="$OR_FIX/routes-f.json"; export THREE_ROLE_PROJECTS_ROOT="$OR_FIXF_PROJECTS"; node "$LED" resolve-artifact --session orFixF --task t --role planner 2>&1); RC=$?
+{ [ "$RC" = "0" ] && echo "$OUT" | grep -q "plan-f.md"; } \
+  && ok "#3593 AC-3(g): resolve-artifact on a completion-then-spawn ledger prints the completion row's artifact path and exits 0" \
+  || bad "#3593 AC-3(g) resolve-artifact should print the plan-f.md path and exit 0 (rc=$RC out=$OUT)"
 
 # ── #2700 AC-5 — the completion gate's `check` (checkRole -> checkSubprocessProvenance, the SAME evaluator
 #    the transition gate's arm 3 consults) must resolve a plan-review artifact that lives ONLY under the
@@ -4949,7 +5083,7 @@ node "$LED" append --session "$SUF" --task uf-c08 --role planner --cairn "cairn:
 node "$LED" append --session "$SUF" --task uf-c09 --role plan-review --dispatch subprocess-openrouter --run-kind bound --run-source dispatch-helper --run-id N1 --dispatch-nonce N1 --pending >/dev/null 2>&1 || UF_OK=0
 node "$LED" append --session "$SUF" --task uf-c09 --role plan-review --artifact "$UF_PLAN" --verdict PASS --receipt N1 >/dev/null 2>&1 || UF_OK=0
 node "$LED" append --session "$SUF" --task uf-c11 --role executor --dispatch subprocess-openrouter --transcript "$TMP/uf-t.jsonl" --nonce N2 --artifact "PR #uf-c11" >/dev/null 2>&1 || UF_OK=0
-node "$LED" append --session "$SUF" --task uf-c16 --role planner --agent uf-p2 --artifact "$UF_PLAN" --dispatch-nonce TOK1 --reviewed-plan "$UF_PLAN" --sense-reroute --effort xhigh --effort-source assigned --model-tier fable --model-version claude-fable-5-1 >/dev/null 2>&1 || UF_OK=0
+node "$LED" append --session "$SUF" --task uf-c16 --role planner --agent uf-p2 --artifact "$UF_PLAN" --dispatch-nonce TOK1 --reviewed-plan "$UF_PLAN" --sense-reroute --effort xhigh --effort-source assigned --model-tier fable --model-version claude-fable-5-2 >/dev/null 2>&1 || UF_OK=0
 node "$LED" append --session "$SUF" --task uf-c12 --role executor --agent uf-e1 --artifact "PR #uf-c12" --effort high --model-version claude-sonnet-4-5 --model-tier sonnet --sense-reroute >/dev/null 2>&1 || UF_OK=0
 node "$LED" append --session "$SUF" --task uf-c12 --role executor --agent uf-e1 --closed-at 2026-09-04T00:00:00.000Z --self-authored --effort high --sense-reroute >/dev/null 2>&1 || UF_OK=0
 node "$LED" append --session "$SUF" --task uf-c14 --role executor --agent uf-e2 --closed-at 2026-09-04T00:00:00.000Z --self-authored false --pending false >/dev/null 2>&1 || UF_OK=0
@@ -5053,7 +5187,7 @@ u_ac1_body() {
       rec("claude-sonnet-5", "msg_A", usageA(5), "thinking"),
       rec("claude-sonnet-5", "msg_A", usageA(5), "tool_use"),
       rec("claude-sonnet-5", "msg_A", usageA(300), "text"),
-      rec("claude-opus-5-5", "msg_B", { input_tokens: 2, output_tokens: 50, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0 }, "text"),
+      rec("claude-opus-5-6", "msg_B", { input_tokens: 2, output_tokens: 50, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0 }, "text"),
       rec("<synthetic>", "msg_S", { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, "text"),
     ];
     process.stdout.write(lines.join("\n") + "\n");
@@ -5344,7 +5478,7 @@ cw_sub_round() { cw_w1 "$1" "$2" "$3"; cw_w2 "$1" "$2" "$3" "$4" "$6"; cw_w3 "$1
 cw_agent_round() { # session task agent verdict closedAt
   mk_tagged "$1" "$3" "$2" plan-review
   mk_diary "$1" "$3" "$2" plan-review "$4"
-  node "$LED" append --session "$1" --task "$2" --role plan-review --agent "$3" --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+  node "$LED" append --session "$1" --task "$2" --role plan-review --agent "$3" --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
   printf '## Review\nDecision: %s\n' "$4" > "$CW_ART/$3.md"
   node "$LED" append --session "$1" --task "$2" --role plan-review --agent "$3" --artifact "$CW_ART/$3.md" --verdict "$4" --closed-at "$5" >/dev/null 2>"$TMP/cw.err"
 }
@@ -5357,7 +5491,7 @@ cw_gate() { node "$LED" gate-plan-review --session "$1" --task "$2" 2>"$TMP/cw-g
 S=cw1; T=t1
 cw_w1 "$S" "$T" "OR-NONCE-r"
 mk_tagged "$S" agOPUS "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
 N=$(cw_prcount "$S" "$T"); R1=$(cw_row "$S" "$T" 1); R2=$(cw_row "$S" "$T" 2)
 { [ "$RC" = "0" ] && [ "$N" = "2" ] && echo "$R1" | grep -q '"dispatch":"subprocess-zai"' && echo "$R1" | grep -q 'dispatch_nonce' && ! echo "$R1" | grep -q '"agentId"' \
   && echo "$R2" | grep -q '"agentId":"agOPUS"' && echo "$R2" | grep -q 'modelVersion' && ! echo "$R2" | grep -q '"verdict"' && ! echo "$R2" | grep -q 'dispatch_nonce' && ! echo "$R2" | grep -q '"run_id"'; } \
@@ -5370,7 +5504,7 @@ mkdir -p "$(dirname "$(cw_led "$S" "$T")")"
 printf '{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:00Z","dispatch_nonce":"h","run_id":"OR-NONCE-x","run_kind":"bound","verdict":"PASS","closedAt":"2026-01-01T00:00:00Z","artifact_path":"x.md"}\n' "$S" > "$(cw_led "$S" "$T")"
 R1BEFORE=$(cw_row "$S" "$T" 1)
 mk_tagged "$S" agOPUS "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
 N=$(cw_prcount "$S" "$T"); R1AFTER=$(cw_row "$S" "$T" 1)
 { [ "$RC" = "0" ] && [ "$N" = "2" ] && [ "$R1BEFORE" = "$R1AFTER" ]; } \
   && ok "#2701 AC-1c: erased-dispatch row still opens a new row, row-1 byte-unchanged (kills MU-2)" \
@@ -5379,7 +5513,7 @@ N=$(cw_prcount "$S" "$T"); R1AFTER=$(cw_row "$S" "$T" 1)
 # ---- AC-1d (degraded stamp, no agentId) --------------------------------------------------------------
 S=cw1d; T=t1d
 cw_w1 "$S" "$T" "OR-NONCE-dg"
-node "$LED" append --session "$S" --task "$T" --role plan-review --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
+node "$LED" append --session "$S" --task "$T" --role plan-review --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>"$TMP/cw.err"; RC=$?
 N=$(cw_prcount "$S" "$T"); R2=$(cw_row "$S" "$T" 2)
 mk_tagged "$S" agSTOP "$T" plan-review
 node "$LED" append --session "$S" --task "$T" --role plan-review --agent agSTOP --closed-at 2026-01-01T00:00:00Z --self-authored >/dev/null 2>"$TMP/cw.err"; RC2=$?
@@ -5393,7 +5527,7 @@ N2=$(cw_prcount "$S" "$T"); R2B=$(cw_row "$S" "$T" 2)
 S=cw2; T=t2
 cw_w1 "$S" "$T" "OR-NONCE-r2"
 mk_tagged "$S" agOPUS "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
 R1=$(cw_row "$S" "$T" 1)
 mk_diary "$S" agOPUS "$T" plan-review FAIL
 node "$LED" append --session "$S" --task "$T" --role plan-review --agent agOPUS --verdict FAIL --artifact "$CW_ART/rev2.md" --closed-at 2026-01-01T02:00:00Z >/dev/null 2>"$TMP/cw.err"; RC=$?
@@ -5472,7 +5606,7 @@ R1=$(cw_row "$S" "$T" 1); N=$(cw_prcount "$S" "$T")
 S=cw6; T=t6
 mkdir -p "$(dirname "$(cw_led "$S" "$T")")" "$THREE_ROLE_PROJECTS_ROOT/proj/$S/subagents"
 printf '{"type":"user","message":{"role":"user","content":"3ROLE_TASK:%s ROLE:plan-review -- do the work"}}\n{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"node hooks/3role-ledger.mjs append --session %s --task %s --role plan-review --agent agOPUS --verdict FAIL --artifact rev2.md"}}]}}\n' "$T" "$S" "$T" > "$THREE_ROLE_PROJECTS_ROOT/proj/$S/subagents/agent-agOPUS.jsonl"
-printf '{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:00Z","dispatch_nonce":"h1","run_id":"OR-NONCE-r6","run_kind":"bound","verdict":"PASS","closedAt":"2026-01-01T02:40:18Z","artifact_path":"rev.md","agentId":"agOPUS","modelVersion":"claude-opus-5-5","modelTier":"opus","effort":"xhigh","effort_source":"observed","self_authored":true,"run_source":"reconcile-spawns"}\n' "$S" > "$(cw_led "$S" "$T")"
+printf '{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:00Z","dispatch_nonce":"h1","run_id":"OR-NONCE-r6","run_kind":"bound","verdict":"PASS","closedAt":"2026-01-01T02:40:18Z","artifact_path":"rev.md","agentId":"agOPUS","modelVersion":"claude-opus-5-6","modelTier":"opus","effort":"xhigh","effort_source":"observed","self_authored":true,"run_source":"reconcile-spawns"}\n' "$S" > "$(cw_led "$S" "$T")"
 BSHA=$(shasum "$(cw_led "$S" "$T")")
 # 6a dry-run
 DRYOUT=$(node "$LED" repair-crosswire --session "$S" --task "$T" --role plan-review --run-id OR-NONCE-r6 --dry-run 2>&1); DRC=$?
@@ -5552,7 +5686,7 @@ S6=cw6vi; T6=t6vi
 mk_tagged "$S6" agA "$T6" plan-review
 node -e 'const fs=require("fs");const [,p,t]=process.argv;fs.appendFileSync(p,JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"tool_use",name:"Bash",input:{command:"node hooks/3role-ledger.mjs append --session s --task "+t+" --role plan-review --verdict $V --artifact x.md"}}]}})+"\n")' "$THREE_ROLE_PROJECTS_ROOT/proj/$S6/subagents/agent-agA.jsonl" "$T6"
 node "$LED" append --session "$S6" --task "$T6" --role plan-review --verdict FAIL --artifact "$CW_ART/x6vi.md" >/dev/null 2>&1; W1RC=$?
-node "$LED" append --session "$S6" --task "$T6" --role plan-review --agent agA --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1; W2RC=$?
+node "$LED" append --session "$S6" --task "$T6" --role plan-review --agent agA --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1; W2RC=$?
 N6VI=$(cw_prcount "$S6" "$T6")
 node "$LED" append --session "$S6" --task "$T6" --role plan-review --agent agA --run-id OR-NONCE-x6vi >/dev/null 2>"$TMP/cw.err"; W3RC=$?
 N6VIB=$(cw_prcount "$S6" "$T6"); R1_6VI=$(cw_row "$S6" "$T6" 1)
@@ -5598,7 +5732,7 @@ S=cw10; T=t10
 cw_w1 "$S" "$T" "OR-NONCE-e5"
 R1_10=$(cw_row "$S" "$T" 1)
 mk_tagged "$S" agFB "$T" plan-review; mk_diary "$S" agFB "$T" plan-review PASS
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agFB --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agFB --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
 N=$(cw_prcount "$S" "$T")
 printf '## Review\nDecision: PASS\n' > "$CW_ART/fb10.md"
 node "$LED" append --session "$S" --task "$T" --role plan-review --artifact "$CW_ART/fb10.md" --verdict PASS --closed-at 2026-01-01T01:00:00Z >/dev/null 2>"$TMP/cw.err"; BVRC=$?
@@ -5650,7 +5784,7 @@ CHK13=$(node "$LED" check --session "$S" --task "$T" 2>&1)
 S=cw14; T=t14
 mkdir -p "$(dirname "$(cw_led "$S" "$T")")"
 printf '## Review\nDISPATCH-NONCE:OR-NONCE-r14\nDecision: PASS\n' > "$CW_ART/plan14.md"
-printf '{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:00Z","dispatch_nonce":"h","run_id":"OR-NONCE-r14","run_kind":"bound","artifact_path":"%s","verdict":"PASS","repair_ticket":"2701"}\n{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:01Z","agentId":"agOPUS","modelVersion":"claude-opus-5-5","modelTier":"opus","effort":"xhigh","effort_source":"observed","self_authored":true,"closedAt":"2026-01-01T01:30:00Z","run_kind":"bound","run_source":"repair-crosswire","repaired_from_run_id":"OR-NONCE-r14"}\n' "$S" "$CW_ART/plan14.md" "$S" > "$(cw_led "$S" "$T")"
+printf '{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:00Z","dispatch_nonce":"h","run_id":"OR-NONCE-r14","run_kind":"bound","artifact_path":"%s","verdict":"PASS","repair_ticket":"2701"}\n{"role":"plan-review","session_id":"%s","ts":"2026-01-01T00:00:01Z","agentId":"agOPUS","modelVersion":"claude-opus-5-6","modelTier":"opus","effort":"xhigh","effort_source":"observed","self_authored":true,"closedAt":"2026-01-01T01:30:00Z","run_kind":"bound","run_source":"repair-crosswire","repaired_from_run_id":"OR-NONCE-r14"}\n' "$S" "$CW_ART/plan14.md" "$S" > "$(cw_led "$S" "$T")"
 mk_tagged "$S" agOPUS "$T" plan-review
 R2_14BEFORE=$(cw_row "$S" "$T" 2)
 cw_sub_round "$S" "$T" "OR-NONCE-d4" PASS 2026-01-01T03:00:00Z "$CW_ART/plan14.md"
@@ -5681,7 +5815,7 @@ SHA_AFTER_RECLAIM=$(shasum "$(cw_led "$S" "$T")")
 # ---- AC-15(b) (S8, an Agent dead round then a z.ai round) --------------------------------------------------------
 S=cw15b; T=t15b
 mk_tagged "$S" agD "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agD --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agD --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
 node "$LED" append --session "$S" --task "$T" --role plan-review --agent agD --closed-at 2026-01-01T01:00:00Z --self-authored >/dev/null 2>&1
 R1_15B=$(cw_row "$S" "$T" 1)
 printf '## ELI5\nplan\n' > "$CW_ART/plan15b.md"
@@ -5726,8 +5860,8 @@ R1_16C=$(sed -n '1p' "$THREE_ROLE_LEDGER_DIR/$S16b/$T.jsonl")
 # ---- AC-17 (Fix A non-regression -- two live Agent rows still refuse; kills MU-19) -----------------------------
 S=cw17; T=t17
 mk_tagged "$S" agP "$T" plan-review; mk_tagged "$S" agQ "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agP --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agQ --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agP --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agQ --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1
 SHA0=$(shasum "$(cw_led "$S" "$T")")
 node "$LED" append --session "$S" --task "$T" --role plan-review --artifact "$CW_ART/fbamb.md" --verdict PASS >/dev/null 2>"$TMP/cw.err"; RC17=$?
 SHA1=$(shasum "$(cw_led "$S" "$T")")
@@ -5790,7 +5924,7 @@ CHK18=$(node "$LED" check --session "$S" --task "$T" 2>&1)
 S=cw20; T=t20
 node "$LED" append --session "$S" --task "$T" --role plan-review --verdict FAIL --artifact "$CW_ART/x20.md" >/dev/null 2>&1; W1RC20=$?
 mk_tagged "$S" agL "$T" plan-review
-node "$LED" append --session "$S" --task "$T" --role plan-review --agent agL --model-version claude-opus-5-5 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1; W2RC20=$?
+node "$LED" append --session "$S" --task "$T" --role plan-review --agent agL --model-version claude-opus-5-6 --model-tier opus --effort xhigh --effort-source assigned >/dev/null 2>&1; W2RC20=$?
 GRC20A=$(cw_gate "$S" "$T")
 node "$LED" append --session "$S" --task "$T" --role plan-review --run-id agL --dispatch-nonce hh20 >/dev/null 2>"$TMP/cw.err"; W3RC20=$?
 N20=$(cw_prcount "$S" "$T")
@@ -5872,11 +6006,11 @@ row2782() {  # <ledger-file> <role> <key> <value> — the LAST row matching role
 }
 
 # ── 2782-AC-1 (must-fire, sibling leak CLOSED): a session whose ONLY tagged transcript is an Agent-tool
-#    plan-review one (claude-opus-5-5); a subprocess-zai pending append + its run-id close bind must land
-#    NO model on the row. Base (red): the blind resolveAgent() search stamped the sibling's claude-opus-5-5
+#    plan-review one (claude-opus-5-6); a subprocess-zai pending append + its run-id close bind must land
+#    NO model on the row. Base (red): the blind resolveAgent() search stamped the sibling's claude-opus-5-6
 #    onto the zai subprocess row.
 S2782A="s2782a"
-mk_tagged_model_2782 "$S2782A" "agent-2782-a" "2782a" "plan-review" "claude-opus-5-5"
+mk_tagged_model_2782 "$S2782A" "agent-2782-a" "2782a" "plan-review" "claude-opus-5-6"
 ZLED2782A="$TMP/ledger-2782-a/$S2782A/2782a.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-a"
   node "$LED" append --session "$S2782A" --task 2782a --role plan-review \
@@ -5893,7 +6027,7 @@ ROW2782A="$(row2782 "$ZLED2782A" plan-review run_id 2782n1)"
 #    --provider on the close append are honored VERBATIM (never clobbered by an observed sibling — base
 #    observed-wins clobbered the explicit value; base also refused --provider as an unknown flag).
 S2782B="s2782b"
-mk_tagged_model_2782 "$S2782B" "agent-2782-b" "2782b" "plan-review" "claude-opus-5-5"
+mk_tagged_model_2782 "$S2782B" "agent-2782-b" "2782b" "plan-review" "claude-opus-5-6"
 ZLED2782B="$TMP/ledger-2782-b/$S2782B/2782b.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-b" CC_ROUTES_JSON="$ZROUTES2782"
   node "$LED" append --session "$S2782B" --task 2782b --role plan-review \
@@ -5911,21 +6045,21 @@ ROW2782B="$(row2782 "$ZLED2782B" plan-review run_id 2782n2)"
 # ── 2782-AC-3 (must-NOT-fire, E1 unchanged): an Agent-tool --agent append auto-captures its OWN
 #    transcript model, byte-identical to base (the gate is row-shape-scoped, never agent-blind).
 S2782C="s2782c"
-mk_tagged_model_2782 "$S2782C" "agent-2782-c" "2782c" "plan-review" "claude-sonnet-5-5"
+mk_tagged_model_2782 "$S2782C" "agent-2782-c" "2782c" "plan-review" "claude-sonnet-5-6"
 ZLED2782C="$TMP/ledger-2782-c/$S2782C/2782c.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-c"
   node "$LED" append --session "$S2782C" --task 2782c --role plan-review \
     --agent agent-2782-c --artifact "$ZFIX2782/artifact.md" >/dev/null 2>&1 )
 ROW2782C="$(row2782 "$ZLED2782C" plan-review agentId agent-2782-c)"
-{ printf '%s' "$ROW2782C" | command grep -q '"mv":"claude-sonnet-5-5"' \
+{ printf '%s' "$ROW2782C" | command grep -q '"mv":"claude-sonnet-5-6"' \
     && printf '%s' "$ROW2782C" | command grep -q '"dispatch":"<absent>"'; } \
-  && ok "2782-AC-3: an E1 --agent append still observed-captures its own transcript model (claude-sonnet-5-5, no dispatch marker; row: $ROW2782C)" \
+  && ok "2782-AC-3: an E1 --agent append still observed-captures its own transcript model (claude-sonnet-5-6, no dispatch marker; row: $ROW2782C)" \
   || bad "2782-AC-3 FAILED (row: $ROW2782C)"
 
 # ── 2782-HO-1 (held-out must-fire, provider-agnostic): --dispatch subprocess-openrouter binds the same
 #    gate — a sibling E1 transcript never lands on an openrouter-class subprocess row either.
 S2782H1="s2782h1"
-mk_tagged_model_2782 "$S2782H1" "agent-2782-h1" "2782h1" "executor" "claude-opus-5-5"
+mk_tagged_model_2782 "$S2782H1" "agent-2782-h1" "2782h1" "executor" "claude-opus-5-6"
 ZLED2782H1="$TMP/ledger-2782-h1/$S2782H1/2782h1.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-h1"
   node "$LED" append --session "$S2782H1" --task 2782h1 --role executor \
@@ -5941,7 +6075,7 @@ ROW2782H1="$(row2782 "$ZLED2782H1" executor run_id 2782nh1)"
 # ── 2782-HO-2 (held-out must-not-fire, mixed E1+E2, N3): a ticket that ALSO had a zai dispatch of the
 #    same role does NOT gate a genuine Agent-tool row — the named agent's own transcript decides (row-level).
 S2782H2="s2782h2"
-mk_tagged_model_2782 "$S2782H2" "agent-2782-h2" "2782h2" "plan-review" "claude-sonnet-5-5"
+mk_tagged_model_2782 "$S2782H2" "agent-2782-h2" "2782h2" "plan-review" "claude-sonnet-5-6"
 ZLED2782H2="$TMP/ledger-2782-h2/$S2782H2/2782h2.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-h2"
   node "$LED" append --session "$S2782H2" --task 2782h2 --role plan-review \
@@ -5949,7 +6083,7 @@ ZLED2782H2="$TMP/ledger-2782-h2/$S2782H2/2782h2.jsonl"
   node "$LED" append --session "$S2782H2" --task 2782h2 --role plan-review \
     --agent agent-2782-h2 --artifact "$ZFIX2782/artifact.md" >/dev/null 2>&1 )
 ROW2782H2="$(row2782 "$ZLED2782H2" plan-review agentId agent-2782-h2)"
-{ printf '%s' "$ROW2782H2" | command grep -q '"mv":"claude-sonnet-5-5"' \
+{ printf '%s' "$ROW2782H2" | command grep -q '"mv":"claude-sonnet-5-6"' \
     && printf '%s' "$ROW2782H2" | command grep -q '"dispatch":"<absent>"'; } \
   && ok "2782-HO-2: mixed E1+E2 — an explicit --agent append on a ticket that also had a zai dispatch still captures ITS OWN transcript model (row: $ROW2782H2)" \
   || bad "2782-HO-2 FAILED (row: $ROW2782H2)"
@@ -6004,7 +6138,7 @@ CHK2782A="$(THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-b" CC_ROUTES_JSON="$ZROUTES2
   || bad "2782-AC-7 FAILED (out=$CHK2782A)"
 
 S2782CTRL="s2782ctrl"
-mk_tagged_model_2782 "$S2782CTRL" "agent-2782-ctrl" "2782ctrl" "plan-review" "claude-sonnet-5-5"
+mk_tagged_model_2782 "$S2782CTRL" "agent-2782-ctrl" "2782ctrl" "plan-review" "claude-sonnet-5-6"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-ctrl"
   node "$LED" append --session "$S2782CTRL" --task 2782ctrl --role plan-review \
     --agent agent-2782-ctrl --artifact "$ZFIX2782/artifact.md" >/dev/null 2>&1 )
@@ -6020,19 +6154,19 @@ ZT1_2782="$ZFIX2782/t-glm53.jsonl";   mk_model_file_2782 "$ZT1_2782" "glm-5.3"
 ZT2_2782="$ZFIX2782/t-glm53f.jsonl";  mk_model_file_2782 "$ZT2_2782" "glm-5.3-flash"
 ZTGONE_2782="$ZFIX2782/t-gone.jsonl"    # deliberately NEVER created (held-out 3)
 S2782E="s2782e"
-mk_tagged_model_2782 "$S2782E" "agent-2782-e" "2782e" "executor" "claude-opus-5-5"
+mk_tagged_model_2782 "$S2782E" "agent-2782-e" "2782e" "executor" "claude-opus-5-6"
 ZLED2782E="$TMP/ledger-2782-e/$S2782E/2782e.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-e" CC_ROUTES_JSON="$ZROUTES2782"
   # (i) a subprocess-zai executor row carrying a WRONG model + a real transcript_path (served glm-5.3)
   node "$LED" append --session "$S2782E" --task 2782e --role executor \
     --dispatch subprocess-zai --transcript "$ZT1_2782" --nonce 2782nonce-a --run-id OR-NONCE-2782a \
-    --model-version claude-opus-5-5 --model-tier opus --provider zai \
+    --model-version claude-opus-5-6 --model-tier opus --provider zai \
     --closed-at 2026-01-02T03:04:05.000Z >/dev/null 2>&1
   # (ii) a subprocess-zai plan-review row with NO model + a real transcript_path (served glm-5.3-flash)
   node "$LED" append --session "$S2782E" --task 2782e --role plan-review \
     --dispatch subprocess-zai --transcript "$ZT2_2782" --nonce 2782nonce-b --run-id OR-NONCE-2782b \
     --closed-at 2026-01-02T03:04:05.000Z >/dev/null 2>&1
-  # (iii) a genuine E1 executor row (observed claude-opus-5-5, NO dispatch) — must stay byte-identical
+  # (iii) a genuine E1 executor row (observed claude-opus-5-6, NO dispatch) — must stay byte-identical
   node "$LED" append --session "$S2782E" --task 2782e --role executor \
     --agent agent-2782-e --artifact "$ZFIX2782/artifact.md" >/dev/null 2>&1 )
 SHA2782PRE="$(shasum "$ZLED2782E")"
@@ -6060,7 +6194,7 @@ ROW2782III="$(row2782 "$ZLED2782E" executor agentId agent-2782-e)"
     && printf '%s' "$ROW2782II" | command grep -q '"mv":"glm-5.3-flash"' \
     && printf '%s' "$ROW2782II" | command grep -q '"mt":"sonnet"' \
     && printf '%s' "$ROW2782II" | command grep -q '"pv":"zai"' \
-    && printf '%s' "$ROW2782III" | command grep -q '"mv":"claude-opus-5-5"' \
+    && printf '%s' "$ROW2782III" | command grep -q '"mv":"claude-opus-5-6"' \
     && printf '%s' "$ROW2782III" | command grep -q '"pv":"<absent>"'; } \
   && ok "2782-AC-8 wet run: rewritten=2, one per-file backup printed, (i)->glm-5.3/opus/zai, (ii)->glm-5.3-flash/sonnet/zai, (iii) E1 row UNCHANGED (i: $ROW2782I ii: $ROW2782II iii: $ROW2782III)" \
   || bad "2782-AC-8 wet run FAILED (rc=$RC2782WET out=$OUT2782WET backups=$NBAK2782 i=$ROW2782I ii=$ROW2782II iii=$ROW2782III)"
@@ -6120,7 +6254,7 @@ ROW2782T="$(row2782 "$ZLED2782T" executor run_id OR-NONCE-2782t)"
 #    The stamped close carries NO --closed-at/--artifact: terminal evidence would make the verdict-less
 #    skip illegal (#1580 clause 1) — this is the operator-reclaim shape F1 repro'd.
 S2782F1="s2782f1"
-mk_tagged_model_2782 "$S2782F1" "agent-2782-f1" "2782f1" "executor" "claude-sonnet-5-5"
+mk_tagged_model_2782 "$S2782F1" "agent-2782-f1" "2782f1" "executor" "claude-sonnet-5-6"
 ZLED2782F1="$TMP/ledger-2782-f1/$S2782F1/2782f1.jsonl"
 ( export THREE_ROLE_LEDGER_DIR="$TMP/ledger-2782-f1" CC_ROUTES_JSON="$ZROUTES2782"
   node "$LED" append --session "$S2782F1" --task 2782f1 --role executor \
@@ -6133,7 +6267,7 @@ ZLED2782F1="$TMP/ledger-2782-f1/$S2782F1/2782f1.jsonl"
     --agent agent-2782-f1 --artifact "$ZFIX2782/artifact.md" >/dev/null 2>&1 )
 ROW2782F1="$(row2782 "$ZLED2782F1" executor agentId agent-2782-f1)"
 { printf '%s' "$ROW2782F1" | command grep -q '"pv":"<absent>"' \
-    && printf '%s' "$ROW2782F1" | command grep -q '"mv":"claude-sonnet-5-5"'; } \
+    && printf '%s' "$ROW2782F1" | command grep -q '"mv":"claude-sonnet-5-6"'; } \
   && ok "2782-AC-9 (fix-1): skip then Agent-tool append — the merged row carries the agent's OWN model and NO provider (base inherited pv:zai; row: $ROW2782F1)" \
   || bad "2782-AC-9 (fix-1) FAILED (row: $ROW2782F1)"
 # ════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -6553,9 +6687,12 @@ if [ -f "$(dirname "${BASH_SOURCE[0]}")/../config/cc-routes.json" ]; then
   RT="$(dirname "${BASH_SOURCE[0]}")/../config/cc-routes.json"
   OUT=$(unset CC_ROUTES_JSON; node "$LED" lint-routes 2>&1); RC=$?
   { [ "$RC" = "0" ]; } && ok "#3060 AC-5: lint-routes clean on the real SSOT" || bad "#3060 AC-5 real SSOT lint (rc=$RC out=$OUT)"
-  { [ "$(jq -r '.seats.executor.size_models.L' "$RT")" = "glm-5.3" ] && [ "$(jq -r '.providers.zai.model_vocabulary["glm-5.3"].tier_equivalent' "$RT")" = "opus" ] \
-    && [ "$(jq -r '.seats.executor.model' "$RT")" = "glm-5.3-flash" ] && [ "$(jq -r '.seats["execution-review"].model' "$RT")" = "glm-5.3" ]; } \
-    && ok "#3060 AC-5 (ER conjunct re-pinned #3520, operator 2026-10-24 'Unlock z.ai reviews now'): real SSOT size_models.L=glm-5.3, flash default, vocab tier opus, execution-review glm-5.3" || bad "#3060 AC-5 real SSOT values"
+  # #3755 RE-ARM (operator 2026-11-14, 'Hybrid seats: only planner on claude.'): the shipped executor is zai glm-5.3 with
+  # no size_models (one model for every size), the planner is the one Claude seat, execution-review stays glm-5.3.
+  { [ "$(jq -r '.seats.executor.model' "$RT")" = "glm-5.3" ] && [ "$(jq -r '.seats.executor.provider' "$RT")" = "zai" ] \
+    && [ "$(jq -r '.providers.zai.model_vocabulary["glm-5.3"].tier_equivalent' "$RT")" = "opus" ] \
+    && [ "$(jq -r '.seats.planner.provider' "$RT")" = "anthropic" ] && [ "$(jq -r '.seats["execution-review"].model' "$RT")" = "glm-5.3" ]; } \
+    && ok "#3060 AC-5 (re-armed #3755, operator 2026-11-14 'Hybrid seats: only planner on claude.'): real SSOT executor zai/glm-5.3, vocab tier opus, planner anthropic, execution-review glm-5.3" || bad "#3060 AC-5 real SSOT values"
   # ---- AC-9: research seat on z.ai (real SSOT) ----
   OUT=$(unset CC_ROUTES_JSON CC_ROLES_ENV; node "$LED" resolve-route --seat research --json 2>/dev/null)
   MODEL9="$(printf '%s' "$OUT" | JF2985 model)"
@@ -6842,7 +6979,7 @@ cat > "$N3190/routes.json" <<'N3190ROUTES'
   }
 }
 N3190ROUTES
-printf 'CC_TIER_SONNET_VERSION=claude-sonnet-5-5\nCC_TIER_OPUS_VERSION=claude-opus-5-5\n' > "$N3190/roles.env"
+printf 'CC_TIER_SONNET_VERSION=claude-sonnet-5-6\nCC_TIER_OPUS_VERSION=claude-opus-5-6\n' > "$N3190/roles.env"
 printf 'the refused brief bytes\n' > "$N3190/brief.txt"
 N3190ID="$(shasum -a 256 "$N3190/brief.txt" | cut -c1-16)"
 n3190row() { printf 'OR-DISPATCH-REFUSED role=%s reason=NEEDLE-LINT task=%s session=none predicate=%s brief=%s ts=1\n' "$1" "$2" "$3" "${4:-$N3190ID}"; }
@@ -7309,10 +7446,10 @@ fi
 # ════════════════════════════════════════════════════════════════════════════════════════════════
 S3140="$TMP/s3140"; mkdir -p "$S3140/tasks/sess1"
 cat > "$S3140/routes.json" <<'S3140J'
-{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-5":{"tier_equivalent":"opus"},"claude-fable-5-1":{"tier_equivalent":"fable"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-5","size_models":{"L":"claude-fable-5-1"}}}}
+{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-6":{"tier_equivalent":"opus"},"claude-fable-5-2":{"tier_equivalent":"fable"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-6","size_models":{"L":"claude-fable-5-2"}}}}
 S3140J
-sed 's/"L":"claude-fable-5-1"/"L":"not-a-model"/' "$S3140/routes.json" > "$S3140/routes-bad.json"
-sed 's/,"size_models":{"L":"claude-fable-5-1"}//' "$S3140/routes.json" > "$S3140/routes-nosize.json"
+sed 's/"L":"claude-fable-5-2"/"L":"not-a-model"/' "$S3140/routes.json" > "$S3140/routes-bad.json"
+sed 's/,"size_models":{"L":"claude-fable-5-2"}//' "$S3140/routes.json" > "$S3140/routes-nosize.json"
 for t3140 in 9001:'"size":"L"' 9002:'"size":"S"' 9003:'"size":"M"' 9004:'"x":1' 9005:'"size":"XL"' 9006:'"size":"l"'; do
   printf '{"id":"%s","subject":"FIXTURE-SUBJECT-SENTINEL","description":"FIXTURE-SUBJECT-SENTINEL","metadata":{%s}}' "${t3140%%:*}" "${t3140#*:}" > "$S3140/tasks/sess1/${t3140%%:*}.json"
 done
@@ -7360,22 +7497,41 @@ OUT=$(env -u CC_ROLES_ENV CC_ROUTES_JSON="$S3140/routes-bad.json" node "$LED" li
 # #3262 item 4: CC_SEAT_PINS_FILE is pinned to a sandbox path that holds no pin, so neither the caller's
 # exported pin file nor the operator's real seat-pin file can reach these two arms.
 if [ -f "$(dirname "$LED")/../config/cc-routes.json" ]; then
+  # TICKET 302 RE-ARM (2026-11-07; #3589): the live planner row has no size_models key (removed by #302), so
+  # the planner answers 'opus medium claude-opus-5-6' at EVERY ticket size, and a tier pin has no effect on
+  # this subprocess seat. Sibling: seat-pin-overlay-smoke-test.sh AC3/path1. The fixture arms above still
+  # prove the size-L overlay mechanism against routes that carry size_models.
   OUT=$(env -u CC_ROLES_ENV -u CC_ROUTES_JSON CC_SEAT_PINS_FILE="$S3140/no-pins.json" node "$LED" resolve-role-model --role planner --task 9001 --session sess1 --tasks-dir "$S3140/tasks" --with-effort --with-version 2>/dev/null)
-  [ "$OUT" = "fable medium claude-fable-5-1" ] && ok "#3140 AC-2.1 (live config): 9001 -> 'fable medium claude-fable-5-1'" || bad "#3140 AC-2.1 live config (got: $OUT)"
+  [ "$OUT" = "opus medium claude-opus-5-6" ] && ok "#3140 AC-2.1 (live config, #302 re-arm): size-L 9001 -> 'opus medium claude-opus-5-6' (no size_models overlay)" || bad "#3140 AC-2.1 live config (got: $OUT)"
   OUT=$(env -u CC_ROLES_ENV -u CC_ROUTES_JSON CC_SEAT_PINS_FILE="$S3140/no-pins.json" node "$LED" resolve-role-model --role planner --task 9002 --session sess1 --tasks-dir "$S3140/tasks" --with-effort --with-version 2>/dev/null)
-  [ "$OUT" = "opus medium claude-opus-5-5" ] && ok "#3140 AC-2.1 (live config): 9002 -> 'opus medium claude-opus-5-5'" || bad "#3140 AC-2.1 live config 9002 (got: $OUT)"
-  # AC-2.5: an operator seat pin wins over the size rule, and clearing it restores fable.
+  [ "$OUT" = "opus medium claude-opus-5-6" ] && ok "#3140 AC-2.1 (live config): 9002 -> 'opus medium claude-opus-5-6'" || bad "#3140 AC-2.1 live config 9002 (got: $OUT)"
+  # AC-2.5 (#302 re-arm): a tier pin (sonnet, != default so a leak turns the arm red) changes nothing on the subprocess planner row.
   export CC_SEAT_PINS_FILE="$S3140/pins.json"
-  env -u CC_ROLES_ENV -u CC_ROUTES_JSON node "$LED" set-seat-pin --role planner --tier opus --reason "ac-2.5 fixture" >/dev/null 2>&1
+  env -u CC_ROLES_ENV -u CC_ROUTES_JSON node "$LED" set-seat-pin --role planner --tier sonnet --reason "ac-2.5 fixture" >/dev/null 2>&1
   rs3140 live 9001
   PIN_OUT="${RS_OUT%% *}"
   env -u CC_ROLES_ENV -u CC_ROUTES_JSON node "$LED" clear-seat-pin --role planner --reason "ac-2.5 fixture cleanup" >/dev/null 2>&1
   rs3140 live 9001
-  { [ "$PIN_OUT" = "opus" ] && [ "${RS_OUT%% *}" = "fable" ]; } \
-    && ok "#3140 AC-2.5: seat pin wins over the size-L rule (opus), cleared -> fable again" || bad "#3140 AC-2.5 (pinned=$PIN_OUT cleared=${RS_OUT%% *})"
+  { [ "$PIN_OUT" = "opus" ] && [ "${RS_OUT%% *}" = "opus" ]; } \
+    && ok "#3140 AC-2.5 (live config, #302 re-arm): tier pin (sonnet) has no effect on the subprocess planner row -> opus; cleared -> opus" || bad "#3140 AC-2.5 (pinned=$PIN_OUT cleared=${RS_OUT%% *})"
   unset CC_SEAT_PINS_FILE
 else
   ok "#3140 live-config arms SKIPPED: config/cc-routes.json not bundled here (plugin copy)"
+fi
+# #375 — the Fable seat resolves to claude-fable-5-2 at medium. Fixture routes ($S3140/routes.json, size-L
+# planner -> fable) plus the LIVE repo pin config/cc-roles.env (CC_ROLES_ENV unset: a set CC_ROLES_ENV is
+# terminal and short-circuits the routes SSOT). HOME is an empty dir so an operator ~/.config/cc-roles.env
+# (first lookup candidate) cannot shadow the repo pin; CLAUDE_PLUGIN_ROOT is unset for the same reason.
+if [ -f "$(dirname "$LED")/../config/cc-roles.env" ]; then
+  mkdir -p "$S3140/h375-empty" "$S3140/h375/.config"
+  OUT=$(env -u CC_ROLES_ENV -u CLAUDE_PLUGIN_ROOT HOME="$S3140/h375-empty" CC_ROUTES_JSON="$S3140/routes.json" CC_SEAT_PINS_FILE="$S3140/no-pins.json" node "$LED" resolve-role-model --role planner --task 9001 --session sess1 --tasks-dir "$S3140/tasks" --with-effort --with-version 2>/dev/null)
+  [ "$OUT" = "fable medium claude-fable-5-2" ] && ok "#375: resolved Fable seat reads claude-fable-5-2 at medium (live cc-roles.env pin)" || bad "#375: resolved Fable seat should read claude-fable-5-2 at medium (got: $OUT)"
+  # negative control: vary the pin through the first lookup candidate ($HOME/.config/cc-roles.env)
+  sed 's/^CC_TIER_FABLE_VERSION=.*/CC_TIER_FABLE_VERSION=claude-fable-5-9/' "$(dirname "$LED")/../config/cc-roles.env" > "$S3140/h375/.config/cc-roles.env"
+  OUT=$(env -u CC_ROLES_ENV -u CLAUDE_PLUGIN_ROOT HOME="$S3140/h375" CC_ROUTES_JSON="$S3140/routes.json" CC_SEAT_PINS_FILE="$S3140/no-pins.json" node "$LED" resolve-role-model --role planner --task 9001 --session sess1 --tasks-dir "$S3140/tasks" --with-effort --with-version 2>/dev/null)
+  [ "$OUT" = "fable medium claude-fable-5-9" ] && ok "#375 neg: resolved Fable version follows the cc-roles.env pin (sentinel claude-fable-5-9)" || bad "#375 neg: resolved Fable version should follow the cc-roles.env pin (got: $OUT)"
+else
+  ok "#375 SKIPPED: config/cc-roles.env not bundled here (plugin copy)"
 fi
 # #3149 — grandfather pre-cutover size-L planners at the model-policy gate (both-ends arms A1-A11).
 # Fixture tickets only (synthetic ids 9960-9962, subject FIXTURE-SUBJECT-SENTINEL); self-contained fixture
@@ -7386,7 +7542,7 @@ fi
 S3149="$TMP/s3149"; mkdir -p "$S3149"
 R3149CUT='"size_models_cutover":"2026-10-15T12:18:54Z"'
 cat > "$S3149/routes.json" <<S3149J
-{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-5":{"tier_equivalent":"opus"},"claude-fable-5-1":{"tier_equivalent":"fable"},"claude-sonnet-5-5":{"tier_equivalent":"sonnet"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-5","size_models":{"L":"claude-fable-5-1"},${R3149CUT}}}}
+{"providers":{"anthropic":{"model_vocabulary":{"claude-opus-5-6":{"tier_equivalent":"opus"},"claude-fable-5-2":{"tier_equivalent":"fable"},"claude-sonnet-5-6":{"tier_equivalent":"sonnet"}}}},"seats":{"planner":{"provider":"anthropic","model":"claude-opus-5-6","size_models":{"L":"claude-fable-5-2"},${R3149CUT}}}}
 S3149J
 sed "s/,${R3149CUT}//" "$S3149/routes.json" > "$S3149/routes-nocut.json"
 sed 's/"size_models_cutover":"2026-10-15T12:18:54Z"/"size_models_cutover":"not-a-date"/' "$S3149/routes.json" > "$S3149/routes-badcut.json"
@@ -7401,7 +7557,7 @@ mk_sub_ts() { # <session> <agentId> <model> <ts-first> <ts-second> — a transcr
 g3149_ledger() {
   mkdir -p "$S3149/tasks/$1"
   printf '{"id":"%s","subject":"FIXTURE-SUBJECT-SENTINEL","description":"FIXTURE-SUBJECT-SENTINEL","metadata":{"size":"%s"}}' "$2" "$3" > "$S3149/tasks/$1/$2.json"
-  mk_sub_model "$1" gR "claude-opus-5-5"; mk_sub_model "$1" gV "claude-opus-5-5"; mk_sub_model "$1" gE "claude-sonnet-5-5"; mk_sub_ts "$1" gP "$4" "$5" "$6"
+  mk_sub_model "$1" gR "claude-opus-5-6"; mk_sub_model "$1" gV "claude-opus-5-6"; mk_sub_model "$1" gE "claude-sonnet-5-6"; mk_sub_ts "$1" gP "$4" "$5" "$6"
   node "$LED" append --session "$1" --task "$2" --role planner         --agent gP --artifact "$TMP/plan.md" >/dev/null
   node "$LED" append --session "$1" --task "$2" --role plan-review      --agent gR --artifact "$TMP/rev.md" >/dev/null
   node "$LED" append --session "$1" --task "$2" --role executor         --agent gE --artifact "PR #9" >/dev/null
@@ -7414,13 +7570,13 @@ g3149_check() {
 }
 # A1: size-L + Opus planner, run start 2026-10-15T20:10:00+08:00 (=12:10:00Z, BEFORE the cutover; lexically
 # AFTER the UTC cutover string, so a string compare fails this arm) -> pass + grandfather note, no planner block.
-g3149_ledger ga1 9960 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger ga1 9960 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check ga1 9960 "$S3149/routes.json"
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner' && printf '%s' "$OUT" | command grep -q 'SIZE-L-GRANDFATHERED'; } \
   && ok "3149-A1: pre-cutover Opus planner on size-L -> pass, SIZE-L-GRANDFATHERED note, no planner MODEL-POLICY (rc=$RC)" || bad "3149-A1 (rc=$RC out=$OUT)"
 # A2: run start 2026-10-15T04:20:00-08:00 (=12:20:00Z, AFTER the cutover; lexically BEFORE the UTC cutover
 # string) -> planner MODEL-POLICY block, non-zero exit exactly as today.
-g3149_ledger ga2 9960 L "claude-opus-5-5" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
+g3149_ledger ga2 9960 L "claude-opus-5-6" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
 g3149_check ga2 9960 "$S3149/routes.json"
 { [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner'; } \
   && ok "3149-A2: post-cutover Opus planner on size-L -> MODEL-POLICY block, non-zero exit (rc=$RC)" || bad "3149-A2 (rc=$RC out=$OUT)"
@@ -7432,7 +7588,7 @@ g3149_check ga2 9960 "$S3149/routes.json"
   && ok "3149-A3: A2 message names size rule + fable re-run + seat-pin last resort + both instants; no CC_ROLE_PLANNER_MODEL" || bad "3149-A3 (out=$OUT)"
 # A4: same shape as A1 but the ledger row ts is FORCED post-cutover -> still grandfathered (D1: the anchor is
 # the transcript start, never the mutable row ts refreshed by every append).
-g3149_ledger ga4 9960 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger ga4 9960 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 node -e '
   const fs = require("fs"); const f = process.argv[1];
   const lines = fs.readFileSync(f, "utf8").split("\n").map(function (l) {
@@ -7445,19 +7601,19 @@ g3149_check ga4 9960 "$S3149/routes.json"
 { [ "$RC" = "0" ] && printf '%s' "$OUT" | command grep -q 'SIZE-L-GRANDFATHERED'; } \
   && ok "3149-A4: pre-cutover transcript + post-cutover row ts -> still grandfathered (anchor is the transcript start)" || bad "3149-A4 (rc=$RC out=$OUT)"
 # A5: no cutover recorded -> the A1 shape blocks (absent key fails closed, no grandfathering by default).
-g3149_ledger ga5 9960 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger ga5 9960 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check ga5 9960 "$S3149/routes-nocut.json"
 { [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner'; } \
   && ok "3149-A5: absent size_models_cutover -> no grandfathering, A1 shape blocks (rc=$RC)" || bad "3149-A5 (rc=$RC out=$OUT)"
 # A6: malformed cutover -> blocks AND stderr names the malformed value (fail closed, loudly).
-g3149_ledger ga6 9960 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger ga6 9960 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check ga6 9960 "$S3149/routes-badcut.json"
 { [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner' && printf '%s' "$OUT" | command grep -q 'SIZE-L-CUTOVER-INVALID'; } \
   && ok "3149-A6: malformed cutover -> block + SIZE-L-CUTOVER-INVALID names the key (rc=$RC)" || bad "3149-A6 (rc=$RC out=$OUT)"
 # A7: planner transcript with NO usable timestamp -> run start unreadable -> blocks (D4 fail closed).
 mkdir -p "$S3149/tasks/ga7"
 printf '{"id":"9960","subject":"FIXTURE-SUBJECT-SENTINEL","description":"FIXTURE-SUBJECT-SENTINEL","metadata":{"size":"L"}}' > "$S3149/tasks/ga7/9960.json"
-mk_sub_model ga7 gR "claude-opus-5-5"; mk_sub_model ga7 gV "claude-opus-5-5"; mk_sub_model ga7 gE "claude-sonnet-5-5"; mk_sub_model ga7 gP "claude-opus-5-5"
+mk_sub_model ga7 gR "claude-opus-5-6"; mk_sub_model ga7 gV "claude-opus-5-6"; mk_sub_model ga7 gE "claude-sonnet-5-6"; mk_sub_model ga7 gP "claude-opus-5-6"
 node "$LED" append --session ga7 --task 9960 --role planner         --agent gP --artifact "$TMP/plan.md" >/dev/null
 node "$LED" append --session ga7 --task 9960 --role plan-review      --agent gR --artifact "$TMP/rev.md" >/dev/null
 node "$LED" append --session ga7 --task 9960 --role executor         --agent gE --artifact "PR #9" >/dev/null
@@ -7466,17 +7622,17 @@ g3149_check ga7 9960 "$S3149/routes.json"
 { [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner' && printf '%s' "$OUT" | command grep -q '<unreadable>'; } \
   && ok "3149-A7: unreadable run start -> block, message shows <unreadable> (fail closed, rc=$RC)" || bad "3149-A7 (rc=$RC out=$OUT)"
 # A8: size-S ticket, Opus planner after the cutover -> passes unchanged, NO grandfather note (not in scope).
-g3149_ledger ga8 9961 S "claude-opus-5-5" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
+g3149_ledger ga8 9961 S "claude-opus-5-6" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
 g3149_check ga8 9961 "$S3149/routes.json"
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'SIZE-L-GRANDFATHERED' && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner'; } \
   && ok "3149-A8: size-S + Opus planner post-cutover -> pass, no grandfather note (unchanged path)" || bad "3149-A8 (rc=$RC out=$OUT)"
 # A9: size-L ticket, FABLE planner after the cutover -> passes (the rule satisfied, unchanged path).
-g3149_ledger ga9 9960 L "claude-fable-5-1" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
+g3149_ledger ga9 9960 L "claude-fable-5-2" "2026-10-15T04:20:00-08:00" "2026-10-15T04:30:00-08:00"
 g3149_check ga9 9960 "$S3149/routes.json"
 { [ "$RC" = "0" ] && ! printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner'; } \
   && ok "3149-A9: size-L + Fable planner post-cutover -> pass (rule satisfied)" || bad "3149-A9 (rc=$RC out=$OUT)"
 # A11: cutover recorded in the FUTURE -> the A1 shape blocks and stderr names the cutover key (fail closed).
-g3149_ledger ga11 9960 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger ga11 9960 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check ga11 9960 "$S3149/routes-futcut.json"
 { [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner' && printf '%s' "$OUT" | command grep -q 'SIZE-L-CUTOVER-FUTURE'; } \
   && ok "3149-A11: future cutover -> block + SIZE-L-CUTOVER-FUTURE names the key (rc=$RC)" || bad "3149-A11 (rc=$RC out=$OUT)"
@@ -7494,7 +7650,7 @@ sed 's/"size_models_cutover":"2026-10-15T12:18:54Z"/"size_models_cutover":"2026-
 sed 's/"size_models_cutover":"2026-10-15T12:18:54Z"/"size_models_cutover":"2026-10-15"/' "$S3149/routes.json" > "$S3149/routes-dateonly.json"
 f1_arm() { # <routes-key> <task-id> <arm-label> <variant-desc> — lint non-zero + the A1 shape no longer grandfathered
   OUTL=$(env -u CC_ROUTES_ENV CC_ROUTES_JSON="$S3149/routes-$1.json" node "$LED" lint-routes 2>&1); RCL=$?
-  g3149_ledger "ga$1" "$2" L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+  g3149_ledger "ga$1" "$2" L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
   g3149_check "ga$1" "$2" "$S3149/routes-$1.json"
   { [ "$RCL" != "0" ] && printf '%s' "$OUTL" | command grep -q 'size_models_cutover' \
     && [ "$RC" != "0" ] && printf '%s' "$OUT" | command grep -q 'MODEL-POLICY: role planner' \
@@ -7507,10 +7663,10 @@ f1_arm dateonly 9972 "3149-F3" "date-only cutover (2026-10-15)"
 # fix1 F4/F5 (must-not-fire, ids 9973-9974): an explicit-offset instant is accepted in BOTH offset spellings
 # of the SAME instant (Z and +08:00) -- lint clean and the pre-cutover planner still grandfathered.
 sed 's/"size_models_cutover":"2026-10-15T12:18:54Z"/"size_models_cutover":"2026-10-15T20:18:54+08:00"/' "$S3149/routes.json" > "$S3149/routes-offcut.json"
-g3149_ledger gaF4 9973 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger gaF4 9973 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check gaF4 9973 "$S3149/routes.json"
 RCF4=$RC; OUTF4=$OUT
-g3149_ledger gaF5 9974 L "claude-opus-5-5" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
+g3149_ledger gaF5 9974 L "claude-opus-5-6" "2026-10-15T20:10:00+08:00" "2026-10-15T20:25:00+08:00"
 g3149_check gaF5 9974 "$S3149/routes-offcut.json"
 OUTL=$(env -u CC_ROUTES_ENV CC_ROUTES_JSON="$S3149/routes-offcut.json" node "$LED" lint-routes 2>&1); RCLF5=$?
 { [ "$RCF4" = "0" ] && printf '%s' "$OUTF4" | command grep -q 'SIZE-L-GRANDFATHERED' && [ "$RC" = "0" ] \
@@ -7718,12 +7874,12 @@ RAR="$TMP/rar"; mkdir -p "$RAR/hooks" "$RAR/config" "$RAR/ledger" "$RAR/tx" "$RA
 cp "$LED" "$RAR/hooks/3role-ledger.mjs"
 cat > "$RAR/config/cc-routes.json" <<'RARROUTES'
 { "providers": {
-    "anthropic": { "model_vocabulary": { "claude-opus-5-5": { "tier_equivalent": "opus" } } },
+    "anthropic": { "model_vocabulary": { "claude-opus-5-6": { "tier_equivalent": "opus" } } },
     "zai": { "model_vocabulary": { "glm-5.3": { "tier_equivalent": "opus" } } } },
   "seats": {
-    "planner": { "provider": "anthropic", "model": "claude-opus-5-5" },
+    "planner": { "provider": "anthropic", "model": "claude-opus-5-6" },
     "plan-review": { "provider": "zai", "model": "glm-5.3", "dispatch": "subprocess-zai", "agent_tool_fallback": "opus" },
-    "execution-review": { "provider": "anthropic", "model": "claude-opus-5-5" } } }
+    "execution-review": { "provider": "anthropic", "model": "claude-opus-5-6" } } }
 RARROUTES
 RAR_SID="sess-3337"; RAR_PINS="$RAR/pins.json"
 rar_run() { # fail closed when any target is unset or outside this suite's $TMP
@@ -7735,7 +7891,7 @@ rar_run() { # fail closed when any target is unset or outside this suite's $TMP
 rar_pin() { # zai | anthropic | none
   case "$1" in
     zai) printf '{"planner":{"route":{"value":"zai/glm-5.3","reason":"fixture","set_at":"2026-01-01T00:00:00Z"}}}\n' > "$RAR_PINS" ;;
-    anthropic) printf '{"planner":{"route":{"value":"anthropic/claude-opus-5-5","reason":"fixture","set_at":"2026-01-02T00:00:00Z"}}}\n' > "$RAR_PINS" ;;
+    anthropic) printf '{"planner":{"route":{"value":"anthropic/claude-opus-5-6","reason":"fixture","set_at":"2026-01-02T00:00:00Z"}}}\n' > "$RAR_PINS" ;;
     none) rm -f "$RAR_PINS" ;;
   esac
 }
@@ -7787,7 +7943,7 @@ rar_tx "$RAR/tx/forged.jsonl" 3337c planner OR-NONCE-3337c glm-5.3 untagged
 rar_row 3337c planner OR-NONCE-3337c "$RAR/tx/forged.jsonl" glm-5.3
 rar_tx "$RAR/tx/other.jsonl" 9999 planner OR-NONCE-other glm-5.3
 rar_row 3337d planner OR-NONCE-3337d "$RAR/tx/other.jsonl" glm-5.3
-rar_tx "$RAR/tx/badmodel.jsonl" 3337e planner OR-NONCE-3337e claude-opus-5-5
+rar_tx "$RAR/tx/badmodel.jsonl" 3337e planner OR-NONCE-3337e claude-opus-5-6
 rar_row 3337e planner OR-NONCE-3337e "$RAR/tx/badmodel.jsonl" glm-5.3
 rar_tx "$RAR/tx/er.jsonl" 3337f execution-review OR-NONCE-3337f glm-5.3
 rar_row 3337f execution-review OR-NONCE-3337f "$RAR/tx/er.jsonl" glm-5.3
